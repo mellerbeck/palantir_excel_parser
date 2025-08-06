@@ -1,0 +1,70 @@
+import { Edits, OntologyEditFunction, Filters, Function, Attachment } from "@foundry/functions-api";
+import { Objects, Students } from "@foundry/ontology-api";
+import * as ExcelJS from "exceljs";
+
+
+export class ExcelParser {
+
+        private async createDictFromStudentExcel(excelBlob: Blob): Promise<Map<string, Map<string, string>>> {
+        const buffer = await excelBlob.arrayBuffer();
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(buffer);
+        const sheet = workbook.worksheets[0];
+        const headers = sheet.getRow(1).values as string[];
+        const requiredHeaders = ['Student Name','Gender','Class Level','Home State','Major','Extracurricular Activity'];
+        const missingHeaders = requiredHeaders.filter(h => !headers.includes(h));
+        if (missingHeaders.length) throw new Error(`Missing required columns: ${missingHeaders.join(', ')}`);
+
+        const result = new Map<string, Map<string, string>>();
+        const missingNames: number[] = [];
+        sheet.eachRow((row, rowIndex) => {
+            if (rowIndex === 1) return; // skip header
+            const cells = row.values as string[];
+            const name = (cells[1] || '').toString().trim();
+            if (!name) {
+                if (cells.some(c => c)) missingNames.push(rowIndex);
+                return;
+            }
+            const innerMap = new Map<string, string>();
+            requiredHeaders.slice(1).forEach((h, i) => {
+                innerMap.set(h, (cells[i + 2] || '').toString().trim());
+            });
+            result.set(name, innerMap);
+        });
+
+        if (missingNames.length > 0) throw new Error(`Missing Student Name in row(s): ${missingNames.join(', ')}`);
+        return result;
+    }
+
+    @Edits(Students)
+    @OntologyEditFunction()
+    public async importStudentsExcel(attachment: Attachment): Promise<void> {
+        const blob = await attachment.readAsync();
+        const studentMap = await this.createDictFromStudentExcel(blob);
+        const names = Array.from(studentMap.keys());
+
+        const existingStudents = await Objects.search().students()
+            .filter(x => x.name.exactMatch(...names))
+            .allAsync();
+
+        const existingMap = new Map(existingStudents.map(s => [s.name!, s]));
+        let createdCount = 0;
+        let updatedCount = 0;
+
+        for (const [name, details] of studentMap.entries()) {
+            let student = existingMap.get(name);
+            if (!student) {
+                student = Objects.create().students(name);
+                createdCount++;
+            } else updatedCount++;
+
+            student.gender = details.get('Gender') || '';
+            student.classLevel = details.get('Class Level') || '';
+            student.homeState = details.get('Home State') || '';
+            student.major = details.get('Major') || '';
+            student.extracurricular = details.get('Extracurricular Activity') || '';
+        }
+
+        console.log(`Import complete. Created: ${createdCount}, Updated: ${updatedCount}`);
+    }
+}
